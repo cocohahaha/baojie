@@ -1,0 +1,8 @@
+{
+  "days": 14,
+  "installers": "~/Documents/90 归档/安装包",
+  "hands_off": ["~/Documents/某个应用自己的目录"],
+  "shelves_only": ["~/Documents/01 进行中/某个被程序写死路径的项目"],
+  "guides": ["~/AGENTS.md", "~/Documents/AGENTS.md"],
+  "keep": []
+}
