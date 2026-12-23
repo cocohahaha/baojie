@@ -229,10 +229,52 @@ def folders(d, c, inside_shelf=False):
             yield from folders(p, c)
 
 
+# ---------- 软链 ----------
+
+def soft_links(c):
+    """文稿、台面和工具目录里现在还通着的软链。node_modules 只看第一层（npm link 放在那里）。"""
+    roots = [c["_root"], *map(full, [d for d in c["desk"] if d != "~"]),
+             *map(full, ["~/.claude", "~/.codex", "~/.agents", "~/.config", "~/.local/bin", "~/bin", "~/.hermes", "~/.openclaw"])]
+    out = set()
+    for root in roots:
+        for dp, dns, fns in os.walk(root):
+            out.update(q for q in (os.path.join(dp, n) for n in dns + fns) if os.path.islink(q) and os.path.exists(q))
+            me, up = os.path.basename(dp), os.path.basename(os.path.dirname(dp))
+            if me == "node_modules":
+                dns[:] = [x for x in dns if x.startswith("@")]
+            elif up == "node_modules" and me.startswith("@"):
+                dns[:] = []
+            else:
+                dns[:] = [x for x in dns if x == "node_modules" or x not in SKIP_WALK]
+    return sorted(out)
+
+
+def fold(p):
+    return nfc(str(p)).casefold()
+
+
+def trace(link):
+    """按软链里写的路径走一遍。返回 (途中按名字进过的地方, 相对写法用 .. 退到的最高处)。"""
+    t = os.readlink(link)
+    cur = os.sep if os.path.isabs(t) else os.path.dirname(link)
+    named, top = set(), None if os.path.isabs(t) else cur
+    for part in t.split(os.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = os.path.dirname(cur)
+            if top is not None and len(cur) < len(top):
+                top = cur
+        else:
+            cur = os.path.join(cur, part)
+            named.add(fold(cur))
+    return named, top if top is None else fold(top)
+
+
 # ---------- 谁在用 ----------
 
 class Users:
-    """程序配置、开着的文件、虚拟环境、git：改名会弄坏的东西，一律不动。"""
+    """程序配置、软链、开着的文件、虚拟环境、git：改名会弄坏的东西，一律不动。"""
     CONFS = ["~/.claude/settings*.json", "~/Library/Application Support/Claude/claude_desktop_config.json",
              "~/.config/opencode/*.json*", "~/.hermes/config.yaml", "~/.cursor/mcp.json", "~/Library/LaunchAgents/*.plist",
              "~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.bash_profile", "~/.gemini/*.json", "~/.openclaw/*.json"]
@@ -283,6 +325,12 @@ class Users:
                     lines.append(nfc(l).replace(nfc(str(HOME)), "~"))
         s.text = "\n".join(lines)
         s.open, s._git, s._code, s._why = set(), {}, {}, {}
+        s.named, s.relative = set(), []
+        for l in soft_links(c):
+            named, top = trace(l)
+            s.named |= named
+            if top is not None:
+                s.relative.append((fold(l), top))
         try:
             out = subprocess.run(["lsof", "-nP", "-Fn"], capture_output=True, timeout=60).stdout
         except Exception:
@@ -337,17 +385,23 @@ class Users:
             s._git[d] = names
         return s._git[d]
 
-    def why(s, it, shelf):
-        """返回不能动的理由；能动返回空。"""
-        k = (it.path, shelf)
+    def why(s, it, shelf, dest=None):
+        """返回不能动的理由；能动返回空。dest 是打算搬到的路径，不知道时按换文件夹算。"""
+        leaving = dest is None or dest.parent != it.path.parent
+        k = (it.path, shelf, leaving)
         if k not in s._why:
-            s._why[k] = s._look(it, shelf)
+            s._why[k] = s._look(it, shelf, leaving)
         return s._why[k]
 
-    def _look(s, it, shelf):
+    def _look(s, it, shelf, leaving):
         p, me = it.path, nfc(str(it.path))
         if s.said(s.text, short(p)) or any(l == me or l.startswith(me + "/") for l in s.links):
             return "程序配置里写着这个路径"
+        here, inside = fold(p), fold(p) + "/"
+        if here in s.named:
+            return "有软链指着它，改名会断"
+        if leaving and any(l.startswith(inside) and not (top + "/").startswith(inside) for l, top in s.relative):
+            return "里面的软链指向外面，换文件夹会断"
         if any(o == me or o.startswith(me + "/") for o in s.open):
             return "正在被打开"
         if not shelf and it.name in s.tracked(p.parent):
@@ -597,7 +651,7 @@ def survey(c, only=None):
             items = members(d, c)
             for _ in range(6):
                 plan = [(i, q, w) for i, q, w in layout(d, items, c) if q != i.path]
-                bad = [(i, w) for i, q, _ in plan for w in [users.why(i, is_shelf(d, c))] if w]
+                bad = [(i, w) for i, q, _ in plan for w in [users.why(i, is_shelf(d, c), q)] if w]
                 if not bad:
                     break
                 lock(items, bad)
@@ -711,7 +765,7 @@ def build(plan, c):
                     i.num = None
         for _ in range(6):
             plan_ = [(i, q, w) for i, q, w in layout(d, items, c, set(want)) if q != i.path]
-            bad = [(i, w) for i, q, _ in plan_ for w in [users.why(i, is_shelf(d, c) or i.incoming)] if w]
+            bad = [(i, w) for i, q, _ in plan_ for w in [users.why(i, is_shelf(d, c) or i.incoming, q)] if w]
             if not bad:
                 break
             skipped += [(short(i.path), i.locked) for i in lock(items, bad)]
@@ -918,6 +972,7 @@ def execute(moves, c, plan_text=""):
     rec.mkdir(parents=True)
     pairs = [(str(i.path), str(q)) for i, q, _ in moves]
     found = gather(docs_near(pairs, c), c, spelled(pairs, c))
+    live = soft_links(c)
     done, dirs, failed = [], [], []
     log = rec / "记录.json"
     save = lambda **k: log.write_text(json.dumps({"time": stamp, "moves": done, "dirs": dirs, **k}, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -939,6 +994,7 @@ def execute(moves, c, plan_text=""):
         except OSError as e:
             failed.append((short(i.path), str(e)))
     edits, broken = rewrite(found, done, c, rec)
+    broken += [f"{short(n)}: {os.readlink(n)}（软链）" for n in (remap(l, done) for l in live) if not os.path.exists(n)]
     save(edits=edits)
     follow_conf(c, done)
     index(c)
