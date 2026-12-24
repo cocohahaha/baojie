@@ -1,37 +1,36 @@
 #!/usr/bin/env python3
-"""保洁：编号、版本号、归档、搬动、撤销。只用标准库，不删除、不覆盖任何文件。
+"""baojie: number, version, archive, move and undo. Standard library only; never deletes, never overwrites.
 
-  baojie.py scan [文件夹 ...] [--out 计划.tsv]   盘点，写出计划，不动文件
-  baojie.py apply 计划.tsv [--go]              预览；加 --go 才执行
-  baojie.py undo [记录文件夹]                   撤销最近一次（或指定的一次）
-  baojie.py check [文件夹 ...]                  只报还有几处不合规矩
-  baojie.py find 关键词                         以前叫这个名字的东西现在在哪
-  baojie.py new 文件夹 主题 [--ext html] [--go]  给新文件取名；--go 同时把旧版收进归档
-  baojie.py keep 路径                           这一份一直留在外面，不按时间归档
+  baojie.py scan [folder ...] [--out plan.tsv]     survey and write a plan, touches nothing
+  baojie.py apply plan.tsv [--go]                  preview; --go to execute
+  baojie.py undo [record folder]                   undo the latest run (or the one given)
+  baojie.py check [folder ...]                     report what still breaks the rules
+  baojie.py find word                              where something with this old name is now
+  baojie.py new folder theme [--ext html] [--go]   name a new file; --go also archives older versions
+  baojie.py keep path                              never archive this one by age
+  baojie.py lang [code]                            show or set the language of folder names
 """
 import argparse, collections, datetime as dt, glob, hashlib, html, json, os, plistlib, re, subprocess, sys
 import unicodedata, urllib.parse
 from pathlib import Path
 
+import lang
+
 HOME = Path(os.environ.get("BAOJIE_HOME") or Path.home())
 CONF = HOME / ".config/baojie/config.json"
-DEFAULT = {
+DEFAULT = {                                    # 收件箱、安装包、记录的位置按语言取名，见 config()
     "root": "~/Documents",                      # 柜子：里面的东西编号、分版本
     "desk": ["~/Desktop", "~/Downloads", "~"],  # 台面：只收散件，不在这里存东西
-    "inbox": "~/Documents/00 收件箱",
-    "installers": "~/Documents/90 归档/安装包",
-    "log": "~/Documents/_整理记录/保洁",
     "days": 14,                                 # 报告类多少天没动过就归档
     "hands_off": [],                            # 应用自己的目录，完全不进去
     "shelves_only": [],                         # 程序写死了路径的项目，只整理里面的报告和截图
     "guides": [],                               # 写着路径的说明文件，搬动后跟着改
     "keep": [],                                 # 不按时间归档的东西
 }
-ARCHIVE = "99 归档"
-SHELF = {"报告", "_截图", "原型", "reports"}
-FIXED = {"agents.md", "claude.md", "gemini.md", "progress.md", "readme.md", "skill.md", "handoff.md", "context.md",
-         "license", "index.html", "changelog.md", "_index.md", "文件夹索引.md", "索引.md", "icon\r"} | SHELF
-ARCH_RX = re.compile(r"^(\d\d[ _])?(归档|旧版|旧版本|作废|作废版|archived?|archives|old)$", re.I)
+BASE_FIXED = {"agents.md", "claude.md", "gemini.md", "progress.md", "readme.md", "skill.md", "handoff.md", "context.md",
+              "license", "index.html", "changelog.md", "_index.md", "文件夹索引.md", "索引.md", "icon\r"}
+# 下面几个随语言变，由 speak() 填
+LANG, NAMES, ARCHIVE, ARCH_RX, SHELF, REPORTS, SHOTS, REVIEW, FIXED = "en", {}, "", None, set(), set(), set(), set(), set()
 MARKS = {".git", "package.json", "pyproject.toml", "cargo.toml", "go.mod", "skill.md", "manifest.json", "wrangler.toml",
          "requirements.txt", "makefile", "package.swift"}
 CODE_DIRS = {"src", "assets", "css", "js", "public", "functions", "scripts", "lib", "dist", "node_modules", "web",
@@ -44,10 +43,21 @@ MEDIA = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".tif", ".tiff", ".s
          ".ttf", ".otf", ".woff", ".woff2"}
 PARTIAL = {".crdownload", ".download", ".part", ".partial", ".tmp"}
 INSTALL = {".dmg", ".pkg", ".exe", ".msi", ".apk", ".ipa"}
-PERIODIC = re.compile(r"(纪要|周报|月报|季报|日报|日页|日记|会议|工资单|账单|发票|收据|minutes|weekly|daily|monthly|recap|invoice|receipt)$", re.I)
+PERIODIC = re.compile(r"(纪要|周报|月报|季报|日报|日页|日记|会议|工资单|账单|发票|收据|紀要|週報|月報|日報|帳單|發票|收據|議事録|請求書|領収書|회의록|주간|월간|청구서|영수증|"
+                      r"minutes|weekly|daily|monthly|recap|invoice|receipt|compte[- ]rendu|facture|reçu|protokoll|rechnung|quittung|acta|factura|recibo)$", re.I)
 SKIP_WALK = {"node_modules", ".git", ".venv", "venv", "__pycache__", "vendor", "dist", "site-packages"}
-STATUS = ("自动", "归档", "留着", "不动", "待定")
-COLS = ["状态", "原路径", "放到", "主题", "版本", "日期", "说明"]
+STATUS = {"auto": "自动", "archive": "归档", "keep": "留着", "skip": "不动", "pending": "待定"}   # 计划表里中英文都认
+READ_STATUS = {**{k: k for k in STATUS}, **{v: k for k, v in STATUS.items()}, "自動": "auto", "歸檔": "archive", "留著": "keep", "不動": "skip"}
+
+
+def L(zh, en):
+    """给人看的话：中文环境用中文，其余用英文，agent 再按用户的语言转述。"""
+    return zh if LANG.startswith("zh") else en
+
+
+def label(status):
+    return L(STATUS[status], status)
+
 
 nfc = lambda s: unicodedata.normalize("NFC", s)
 full = lambda s: Path(os.path.expanduser(str(s).replace("~", str(HOME), 1) if str(s).startswith("~") else str(s)))
@@ -55,15 +65,63 @@ short = lambda p: nfc(str(p)).replace(nfc(str(HOME)), "~", 1)
 today = lambda: dt.date.fromisoformat(os.environ["BAOJIE_TODAY"]) if os.environ.get("BAOJIE_TODAY") else dt.date.today()
 
 
+def raw_conf():
+    return json.loads(CONF.read_text(encoding="utf-8")) if CONF.is_file() else {}
+
+
+def language(raw):
+    """用户指定 > 这台电脑以前整理时用的 > 系统语言。返回 (代码, 来源)。"""
+    for value, source in ((os.environ.get("BAOJIE_LANG"), "env"), (raw.get("lang"), "saved")):
+        if lang.code(value):
+            return lang.code(value), source
+    root = full(raw.get("root", DEFAULT["root"]))
+    for code, n in lang.NAMES.items():
+        record = lang.RECORDS.get(code, lang.RECORDS["en"])["record"]
+        if any((root / n["log"]).glob("20*/" + record)):
+            return code, "records"
+    return lang.system(), "system"
+
+
+def speak(code, raw):
+    global LANG, NAMES, ARCHIVE, ARCH_RX, SHELF, REPORTS, SHOTS, REVIEW, FIXED
+    LANG = code
+    NAMES = {**lang.NAMES.get(code, lang.NAMES["en"]), **raw.get("names", {})}
+    used = [NAMES, *lang.NAMES.values()]       # 各种语言的报告夹都认：换过语言、文件夹中英混着的照常整理
+    REPORTS = {"reports"} | {n["reports"].casefold() for n in used}
+    SHOTS = {n["screenshots"].casefold() for n in used}
+    SHELF = REPORTS | SHOTS | {n["prototypes"].casefold() for n in used}
+    REVIEW = {n["review"].casefold() for n in [*lang.NAMES.values(), NAMES]}
+    FIXED = BASE_FIXED | SHELF
+    ARCHIVE = NAMES["archive"]
+    own = re.escape(re.sub(r"^\d\d[ _]", "", ARCHIVE))
+    ARCH_RX = re.compile(rf"^(\d\d[ _])?({lang.ARCHIVE_WORDS}|{own})$", re.I)
+
+
+def record_name(what):
+    return lang.RECORDS.get(LANG, lang.RECORDS["en"])[what]
+
+
 def config():
+    raw = raw_conf()
+    code, source = language(raw)
+    speak(code, raw)
+    base = raw.get("root", DEFAULT["root"])
     c = dict(DEFAULT)
-    if CONF.is_file():
-        c.update(json.loads(CONF.read_text(encoding="utf-8")))
+    c.update(inbox=f"{base}/{NAMES['inbox']}", installers=f"{base}/{NAMES['area']}/{NAMES['installers']}", log=f"{base}/{NAMES['log']}")
+    c.update(raw)
+    c["_lang"], c["_source"], c["_saved"] = code, source, "lang" in raw
     c["_root"], c["_inbox"], c["_log"] = full(c["root"]), full(c["inbox"]), full(c["log"])
     c["_off"] = {nfc(str(full(p))) for p in c["hands_off"]} | {nfc(str(c["_log"].parent)), nfc(str(c["_log"]))}
     c["_shelves"] = {nfc(str(full(p))) for p in c["shelves_only"]}
     c["_keep"] = {nfc(str(full(p))) for p in c["keep"]}
     return c
+
+
+def remember(c):
+    """第一次真正动手时把语言记下来，以后改系统语言也不会换文件夹名。"""
+    if not c["_saved"]:
+        update_conf(lang=c["_lang"])
+        c["_saved"] = True
 
 
 # ---------- 读名字 ----------
@@ -74,8 +132,8 @@ _D = r"(20\d\d)([-_./年]?)(0[1-9]|1[0-2])[-_./月]?(0[1-9]|[12]\d|3[01])日?"
 DATE_TAIL = re.compile(r"[\s_\-·（(\[]*(?<!\d)" + _D + r"[）)\]]?$")
 DATE_HEAD = re.compile(r"^" + _D + r"(?!\d)[\s_\-·]+")
 VER_TAIL = re.compile(r"(?:^|[\s_\-·（(.])[vV](\d+(?:\.\d+)*)[）)]?$")
-COPY_TAIL = re.compile(r"(?:\s*[（(]\d{1,2}[）)]|[\s_\-]*(?:副本|拷贝|的副本)(?:\s*\d+)?|\s+copy(?:\s*\d+)?)$", re.I)
-FINAL_TAIL = re.compile(r"[\s_\-·（(]*(?:最终版|终版|定稿|最新版|新版|修改版|final)[）)]?$", re.I)
+COPY_TAIL = re.compile(r"(?:\s*[（(]\d{1,2}[）)]|[\s_\-]*(?:副本|拷贝|拷貝|的副本|のコピー|복사본)(?:\s*\d+)?|\s+(?:copy|copie|kopie|copia|cópia)(?:\s*\d+)?)$", re.I)
+FINAL_TAIL = re.compile(r"[\s_\-·（(]*(?:最终版|终版|定稿|最新版|新版|修改版|最終版|최종본|final)[）)]?$", re.I)
 DATE_ONLY = re.compile(r"^20\d\d([-_.]?\d\d){0,2}$")
 
 
@@ -121,7 +179,7 @@ class Item:
         st = s.path.lstat()
         s.mtime, s.size = st.st_mtime, st.st_size
         s.born = getattr(st, "st_birthtime", st.st_mtime)
-        s.status, s.note, s.incoming, s.locked = "自动", "", False, ""
+        s.status, s.note, s.incoming, s.locked = "auto", "", False, ""
 
     @property
     def when(s):
@@ -162,7 +220,7 @@ def is_machine(d):
 def is_set(d):
     """成套素材（连续帧、批量截图、录音）：文件夹编号，里面不逐个改。"""
     fs = [p.suffix.lower() for p in entries(d) if p.is_file() and not p.name.startswith(".")]
-    if nfc(Path(d).parent.name) == "_截图" and fs:
+    if nfc(Path(d).parent.name).casefold() in SHOTS and fs:
         return True
     media = sum(x in MEDIA for x in fs)
     return (len(fs) >= 12 and media >= 0.8 * len(fs)) or (len(fs) > 30 and collections.Counter(fs).most_common(1)[0][1] >= 0.8 * len(fs))
@@ -174,7 +232,7 @@ def tool_named(d, c):
         parts = Path(d).relative_to(c["_root"]).parts
     except ValueError:
         return False
-    return len(parts) > 3 and bool(re.match(r"^[a-z0-9][a-z0-9._-]*$", parts[-1])) and not DATE_ONLY.match(parts[-1]) and parts[-1] not in SHELF
+    return len(parts) > 3 and bool(re.match(r"^[a-z0-9][a-z0-9._-]*$", parts[-1])) and not DATE_ONLY.match(parts[-1]) and parts[-1].casefold() not in SHELF
 
 
 def serial(kids):
@@ -190,7 +248,7 @@ def serial(kids):
 
 def members(d, c):
     """这个文件夹里归保洁管的东西。"""
-    kids = [p for p in entries(d) if not p.name.startswith(".") and nfc(p.name).lower() not in FIXED
+    kids = [p for p in entries(d) if not p.name.startswith(".") and nfc(p.name).casefold() not in FIXED
             and not re.match(r"^[A-Z0-9_\-]+\.md$", p.name)
             and not p.name.startswith("_") and not p.is_symlink() and nfc(str(p)) not in c["_off"] | c["_shelves"]
             and p.suffix.lower() not in PARTIAL and not (p.is_dir() and tool_named(p, c)) and not (p.is_dir() and (ARCH_RX.match(nfc(p.name)) or DATE_ONLY.match(p.name)))]
@@ -206,7 +264,8 @@ def archive_of(d):
 
 
 def is_shelf(d, c):
-    return nfc(Path(d).name) in SHELF or bool(re.match(r"^(\d\d )?报告$", nfc(Path(d).name)))
+    name = nfc(Path(d).name).casefold()
+    return name in SHELF or re.sub(r"^\d\d ", "", name) in REPORTS
 
 
 def folders(d, c, inside_shelf=False):
@@ -223,7 +282,7 @@ def folders(d, c, inside_shelf=False):
             continue
         if ARCH_RX.match(n) or n in SKIP_WALK:
             continue
-        if n in SHELF:
+        if n.casefold() in SHELF:
             yield from folders(p, c, True)
         elif not n.startswith("_") and not machine and not fixed and not tool_named(p, c):
             yield from folders(p, c)
@@ -356,7 +415,7 @@ class Users:
             parts = Path(p).relative_to(s.c["_root"]).parts
         except ValueError:
             return None
-        depth = 3 if len(parts) > 2 and re.match(r"^\d\d ", parts[0]) and re.match(r"^\d\d ", parts[1]) and not re.match(r"^\d\d 报告$", parts[0]) else 2
+        depth = 3 if len(parts) > 2 and re.match(r"^\d\d ", parts[0]) and re.match(r"^\d\d ", parts[1]) and nfc(parts[0][3:]).casefold() not in REPORTS else 2
         return s.c["_root"].joinpath(*parts[:depth]) if len(parts) > depth else None
 
     def code(s, root):
@@ -396,31 +455,31 @@ class Users:
     def _look(s, it, shelf, leaving):
         p, me = it.path, nfc(str(it.path))
         if s.said(s.text, short(p)) or any(l == me or l.startswith(me + "/") for l in s.links):
-            return "程序配置里写着这个路径"
+            return L("程序配置里写着这个路径", "a program's settings name this path")
         here, inside = fold(p), fold(p) + "/"
         if here in s.named:
-            return "有软链指着它，改名会断"
+            return L("有软链指着它，改名会断", "a symlink points at it and would break")
         if leaving and any(l.startswith(inside) and not (top + "/").startswith(inside) for l, top in s.relative):
-            return "里面的软链指向外面，换文件夹会断"
+            return L("里面的软链指向外面，换文件夹会断", "a relative symlink inside would break if moved")
         if any(o == me or o.startswith(me + "/") for o in s.open):
-            return "正在被打开"
+            return L("正在被打开", "open in a program")
         if not shelf and it.name in s.tracked(p.parent):
-            return "在 git 仓库里"
+            return L("在 git 仓库里", "tracked in a git repository")
         if it.isdir:
             now = dt.datetime.now().timestamp()
             for q in [x for k in entries(p) for x in ([k] if k.is_file() else entries(k) if k.is_dir() and not k.is_symlink() else [])]:
                 if q.is_file() and not q.name.startswith(".") and 0 <= now - q.stat().st_mtime < 1800:
-                    return "半小时内还在改"
+                    return L("半小时内还在改", "changed in the last half hour")
             for dp, dns, fns in os.walk(p):
                 if "pyvenv.cfg" in fns:
-                    return "里面有 Python 环境，改名会失效"
+                    return L("里面有 Python 环境，改名会失效", "contains a Python environment that renaming would break")
                 g = os.path.join(dp, ".git")
                 if os.path.isfile(g) or os.path.isdir(os.path.join(g, "worktrees")):
-                    return "里面有 git 工作树，改名会失效"
+                    return L("里面有 git 工作树，改名会失效", "contains git worktrees that renaming would break")
                 dns[:] = [x for x in dns if x not in ("node_modules", ".git", "__pycache__")] if dp.count(os.sep) - me.count(os.sep) < 4 else []
         root = s.project(p)
         if root and not shelf and s.said(s.code(root), it.name):
-            return "项目里的脚本写着这个名字"
+            return L("项目里的脚本写着这个名字", "a script in the project uses this name")
         return ""
 
 
@@ -443,7 +502,7 @@ def idle_days(it):
     """距离最后一次改动或打开多少天。"""
     if it.isdir:
         fs = [x for p in entries(it.path) for x in ([p] if p.is_file() else entries(p) if p.is_dir() and not p.is_symlink() else [])
-              if x.is_file() and not x.name.startswith(".") and x.name.lower() not in FIXED]
+              if x.is_file() and not x.name.startswith(".") and x.name.casefold() not in FIXED]
         t = max([p.lstat().st_mtime for p in fs] or [0])
         fs = [p for p in fs if p.parent == it.path][:40]
     else:
@@ -470,9 +529,9 @@ def key(it):
 def layout(folder, items, c, planned=None):
     """给一个文件夹里的东西定编号、版本和去处。返回 [(item, 目标路径, 说明)]。"""
     shelf, arch = is_shelf(folder, c), archive_of(folder)
-    shots = nfc(Path(folder).name) == "_截图"
+    shots = nfc(Path(folder).name).casefold() in SHOTS
     # 计划之外、还没编过号的东西不参与，但占着位置
-    live = [i for i in items if i.status not in ("不动", "待定") and not i.locked and i.theme and (planned is None or i.path in planned or i.tidy)]
+    live = [i for i in items if i.status not in ("skip", "pending") and not i.locked and i.theme and (planned is None or i.path in planned or i.tidy)]
     old = [Item(p) for p in entries(arch) if not p.name.startswith(".")] if arch.is_dir() else []
     seen = collections.defaultdict(set)
     for i in live:
@@ -543,14 +602,14 @@ def layout(folder, items, c, planned=None):
                     continue
                 date = i.when if shelf and i.ver != "-" else i.date
                 why, dest = "", folder
-                if i.status == "归档":
-                    dest, why = arch, "归档"
-                elif i.status == "留着" or nfc(str(i.path)) in c["_keep"]:
-                    why = "留在外面"
+                if i.status == "archive":
+                    dest, why = arch, L("归档", "archive")
+                elif i.status == "keep" or nfc(str(i.path)) in c["_keep"]:
+                    why = L("留在外面", "kept out")
                 elif not newest and i.ver != "-":
-                    dest, why = arch, f"旧版，已有 v{names[len(real) - 1]}"
+                    dest, why = arch, L("旧版，已有 v", "older version, latest is v") + str(names[len(real) - 1])
                 elif shelf and not i.incoming and idle > c["days"]:
-                    dest, why = arch, f"{idle} 天没动过"
+                    dest, why = arch, L(f"{idle} 天没动过", f"untouched for {idle} days")
                 if i.num == nums[k] and i.ver == names[idx] or (i.num == nums[k] and i.ver == "-"):
                     name = i.name if i.date == date and theme in (i.theme, i.said) else None
                 else:
@@ -560,7 +619,8 @@ def layout(folder, items, c, planned=None):
         for i in dup:
             first = next(t for t in twins.values() if i in t)
             first = sorted(first, key=lambda x: (x.copy, x.num is None, x.when))[0]
-            out.append((i, arch / (" ".join(x for x in (f"{nums[k]:02d}", theme, i.date or "", "重复") if x) + i.ext), f"和「{first.name}」内容相同"))
+            out.append((i, arch / (" ".join(x for x in (f"{nums[k]:02d}", theme, i.date or "", NAMES["duplicate"]) if x) + i.ext),
+                        L(f"和「{first.name}」内容相同", f"same content as \"{first.name}\"")))
     # 同名时加尾号，不覆盖
     taken = {nfc(p.name).casefold() for p in entries(arch)}
     final = []
@@ -585,7 +645,7 @@ def targets(args, c):
         p = full(a)
         if not p.is_dir():
             hits = [q for q in glob.glob(str(c["_root"] / "**" / f"*{glob.escape(a)}*"), recursive=True) if os.path.isdir(q)] if "/" not in a else []
-            sys.exit(f"没有这个文件夹: {a}" + ("\n是不是：\n" + "\n".join(short(h) for h in hits[:10]) if hits else ""))
+            sys.exit(L("没有这个文件夹: ", "no such folder: ") + a + (L("\n是不是：\n", "\ndid you mean:\n") + "\n".join(short(h) for h in hits[:10]) if hits else ""))
         out.append(p)
     return out
 
@@ -597,18 +657,18 @@ def loose(c, only):
         if only and d not in only:
             continue
         for p in entries(d):
-            if p.name.startswith(".") or p.is_symlink() or p.suffix.lower() in PARTIAL | {".app"} or p.name.lower() in FIXED:
+            if p.name.startswith(".") or p.is_symlink() or p.suffix.lower() in PARTIAL | {".app"} or nfc(p.name).casefold() in FIXED:
                 continue
             if d == HOME and not p.is_file():
                 continue
             out.append(p)
     root = c["_root"]
     if not only or root in only:
-        out += [p for p in entries(root) if not p.name.startswith((".", "_")) and nfc(p.name).lower() not in FIXED and not p.is_symlink()
-                and nfc(str(p)) not in c["_off"] and not NUM2.match(nfc(p.name)) and not (p.is_dir() and nfc(p.name) in SHELF)]
+        out += [p for p in entries(root) if not p.name.startswith((".", "_")) and nfc(p.name).casefold() not in FIXED and not p.is_symlink()
+                and nfc(str(p)) not in c["_off"] and not NUM2.match(nfc(p.name)) and not (p.is_dir() and nfc(p.name).casefold() in SHELF)]
     if (not only or c["_inbox"] in only or root in only) and c["_inbox"].is_dir():
         for p in entries(c["_inbox"]):
-            if p.name.startswith(".") or nfc(p.name) == "待确认":
+            if p.name.startswith(".") or nfc(p.name).casefold() in REVIEW:
                 continue
             out += [q for q in entries(p) if not q.name.startswith(".")] if p.is_dir() and DATE_ONLY.match(p.name) else [p]
     return out
@@ -626,17 +686,17 @@ def survey(c, only=None):
     for p in loose(c, only):
         i = Item(p)
         w = users.why(i, True)
-        size = f"{i.size / 1e6:.1f} MB" if not i.isdir else "文件夹"
+        size = f"{i.size / 1e6:.1f} MB" if not i.isdir else L("文件夹", "folder")
         note = " · ".join(x for x in (size, dt.date.fromtimestamp(i.mtime).isoformat(), source_of(p)) if x)
         if w:
             held.append((i, w)); continue
         if p.suffix.lower() in INSTALL:
-            desk.append([("自动", short(p), c["installers"], i.said, "", "", f"安装包 · {note}")])
+            desk.append([(label("auto"), short(p), c["installers"], i.said, "", "", L("安装包", "installer") + f" · {note}")])
         else:
-            desk.append([("待定", short(p), "", i.said, "", i.date or "", note)])
+            desk.append([(label("pending"), short(p), "", i.said, "", i.date or "", note)])
     skip = {nfc(str(c["_inbox"]))}
     roots = only or [c["_root"]]
-    seen, going = set(), set()
+    seen, going, archived = set(), set(), 0
     for r in roots:
         try:
             r.relative_to(c["_root"])
@@ -658,9 +718,10 @@ def survey(c, only=None):
             held += [(i, i.locked) for i in items if i.locked]
             going |= {i.path for i, q, _ in plan if i.isdir and q.parent != d}
             for i, q, w in plan:
-                change.append((("自动", short(i.path), "", i.theme if q.parent != d or i.said == i.theme else i.said, i.ver or "", i.date or "",
-                                "→ " + (f"{q.parent.name}/" if q.parent != d else "") + q.name + (f"（{w}）" if w else ""))))
-    return change, held, [r[0] for r in desk]
+                archived += q.parent != d and bool(ARCH_RX.match(nfc(q.parent.name)))
+                change.append(((label("auto"), short(i.path), "", i.theme if q.parent != d or i.said == i.theme else i.said, i.ver or "", i.date or "",
+                                "→ " + (f"{q.parent.name}/" if q.parent != d else "") + q.name + (L(f"（{w}）", f" ({w})") if w else ""))))
+    return change, held, [r[0] for r in desk], archived
 
 
 def lock(items, bad):
@@ -669,30 +730,32 @@ def lock(items, bad):
     for i, w in bad:
         for j in items:
             if not j.locked and (j is i or j.stem == i.stem):
-                j.locked = w if j is i else f"和「{i.name}」是一对，那个不能改名"
+                j.locked = w if j is i else L(f"和「{i.name}」是一对，那个不能改名", f"paired with \"{i.name}\", which cannot be renamed")
                 new.append(j)
     return new
 
 
 def cmd_scan(a, c):
     only = targets(a.path, c)
-    change, held, desk = survey(c, only)
-    out = Path(a.out) if a.out else c["_log"] / "计划.tsv"
+    change, held, desk, arch = survey(c, only)
+    out = Path(a.out) if a.out else c["_log"] / record_name("plan")
     out.parent.mkdir(parents=True, exist_ok=True)
+    cols = L("状态 原路径 放到 主题 版本 日期 说明", "status path move-to theme version date note").split()
     with open(out, "w", encoding="utf-8") as f:
-        f.write("# 状态: 自动 归档 留着 不动 待定。同一个文件夹里主题相同就是同一份东西的不同版本；版本写 - 表示日期是身份、不分版本。\n")
-        f.write("#" + "\t".join(COLS) + "\n")
+        f.write(L("# 状态: 自动 归档 留着 不动 待定。同一个文件夹里主题相同就是同一份东西的不同版本；版本写 - 表示日期是身份、不分版本。\n",
+                  "# status: auto archive keep skip pending. Same theme in one folder means versions of one thing; version - means the date is its identity.\n"))
+        f.write("#" + "\t".join(cols) + "\n")
         for r in desk + change:
             f.write("\t".join(str(x).replace("\t", " ") for x in r) + "\n")
         for i, w in held:
-            f.write(f"#不动\t{short(i.path)}\t\t\t\t\t{w}\n")
-    arch = sum(f"→ {ARCHIVE}" in r[6] or "归档/" in r[6] for r in change)
-    print(f"散件 {len(desk)}，要改名 {len(change) - arch}，要归档 {arch}，不能动 {len(held)}")
+            f.write(f"#{label('skip')}\t{short(i.path)}\t\t\t\t\t{w}\n")
+    print(L(f"散件 {len(desk)}，要改名 {len(change) - arch}，要归档 {arch}，不能动 {len(held)}",
+            f"loose {len(desk)}, to rename {len(change) - arch}, to archive {arch}, left alone {len(held)}"))
     for w, n in collections.Counter(w for _, w in held).most_common():
-        print(f"  不能动 · {w}: {n}")
+        print(L("  不能动", "  left alone") + f" · {w}: {n}")
     for d, n in collections.Counter(str(Path(r[1]).parent) for r in change).most_common(25):
         print(f"  {n:4d}  {d}")
-    print(f"计划: {out}")
+    print(L("计划: ", "plan: ") + str(out))
 
 
 # ---------- 执行 ----------
@@ -704,12 +767,13 @@ def read_plan(path):
         if not l.strip() or l.startswith("#"):
             continue
         f = (l.split("\t") + [""] * 7)[:7]
-        if f[0] not in STATUS:
-            sys.exit(f"第 {n} 行状态写错了: {f[0]}")
+        if f[0] not in READ_STATUS:
+            sys.exit(L(f"第 {n} 行状态写错了: {f[0]}", f"line {n}: unknown status {f[0]}"))
+        f[0] = READ_STATUS[f[0]]
         if f[4] and f[4] != "-" and not re.match(r"^v?\d+(\.\d+)*$", f[4], re.I):
-            sys.exit(f"第 {n} 行版本写错了: {f[4]}")
+            sys.exit(L(f"第 {n} 行版本写错了: {f[4]}", f"line {n}: bad version {f[4]}"))
         if f[5] and not re.match(r"^20\d\d-\d\d-\d\d$", f[5]):
-            sys.exit(f"第 {n} 行日期写错了: {f[5]}")
+            sys.exit(L(f"第 {n} 行日期写错了: {f[5]}", f"line {n}: bad date {f[5]}"))
         rows.append(f)
     return rows
 
@@ -723,10 +787,10 @@ def numbered_dir(p, c, made):
         return p
     root = c["_root"]
     if root not in p.parents:
-        sys.exit(f"目标不在文稿里: {p}")
+        sys.exit(L("目标不在文稿里: ", "destination is outside Documents: ") + str(p))
     parent = numbered_dir(p.parent, c, made)
     name = nfc(p.name)
-    if name not in SHELF and not name.startswith("_") and not NUM2.match(name) and not DATE_ONLY.match(name):
+    if name.casefold() not in SHELF and not name.startswith("_") and not NUM2.match(name) and not DATE_ONLY.match(name):
         hit = [q for q in entries(parent) if q.is_dir() and nfc(NUM2.sub("", nfc(q.name))) == name]
         if hit:
             made[p] = hit[0]; return hit[0]
@@ -742,12 +806,12 @@ def build(plan, c):
     for st, src, dst, theme, ver, date, _ in rows:
         p = full(src)
         if not os.path.lexists(p):
-            skipped.append((src, "原来的位置上已经没有了")); continue
-        if st in ("待定", "不动"):
-            skipped.append((src, "还没定去处" if st == "待定" else "按计划不动")); continue
+            skipped.append((src, L("原来的位置上已经没有了", "no longer at that path"))); continue
+        if st in ("pending", "skip"):
+            skipped.append((src, L("还没定去处", "no destination decided yet") if st == "pending" else L("按计划不动", "skipped by the plan"))); continue
         d = numbered_dir(dst, c, made) if dst else p.parent
         if not dst and p.parent in [full(x) for x in c["desk"]] + [c["_root"]]:
-            skipped.append((src, "没写放到哪里")); continue
+            skipped.append((src, L("没写放到哪里", "no destination written"))); continue
         by[d][p] = (st, clean(theme), ver.lstrip("vV") if ver else None, date or None, bool(dst) and d != p.parent)
     moves = []
     for d, want in by.items():
@@ -774,12 +838,12 @@ def build(plan, c):
     for i, q, w in moves:
         same = os.path.lexists(q) and os.path.samefile(q, i.path)
         if len(q.name.encode()) > 250:
-            skipped.append((short(i.path), "新名字太长")); continue
+            skipped.append((short(i.path), L("新名字太长", "new name is too long"))); continue
         k = nfc(str(q)).casefold()
         if (os.path.lexists(q) and not same) or k in dests or any(nfc(x.name).casefold() == q.name.casefold() and x != i.path for x in entries(q.parent)):
-            skipped.append((short(i.path), f"「{q.name}」已经有了")); continue
+            skipped.append((short(i.path), L(f"「{q.name}」已经有了", f"\"{q.name}\" already exists"))); continue
         if str(q).startswith(str(i.path) + os.sep):
-            skipped.append((short(i.path), "目标在它自己里面")); continue
+            skipped.append((short(i.path), L("目标在它自己里面", "destination is inside itself"))); continue
         dests.add(k); ok.append((i, q, w))
     # 先跨文件夹搬，再从最里层往外改名，路径不会中途失效
     ok.sort(key=lambda m: (not m[0].incoming, -len(m[0].path.parts)))
@@ -935,7 +999,7 @@ def rewrite(found, moves, c, rec):
             new = respell(new, pairs)
         if new != text:
             st = os.stat(now)
-            keep = rec / "改前" / f"{len(edits):04d}{Path(f).suffix}"
+            keep = rec / record_name("before") / f"{len(edits):04d}{Path(f).suffix}"
             keep.parent.mkdir(parents=True, exist_ok=True)
             keep.write_bytes(open(now, "rb").read())
             with open(now, "w", encoding="utf-8", newline="") as fh:
@@ -960,7 +1024,10 @@ def index(c):
             for p in (x for x in entries(g) if (x / "AGENTS.md").is_file()):
                 m = re.search(r"^status:\s*(.+)$", (p / "AGENTS.md").read_text(encoding="utf-8", errors="replace"), re.M)
                 rows.append(f"| {nfc(z.name)} | {nfc(g.name)} | {nfc(p.name)} | {m.group(1).strip() if m else ''} |")
-    f.write_text("# 现在在做什么\n\n保洁时自动生成于 " + today().isoformat() + "，不要手改。\n\n| 区 | 组 | 项目 | 状态 |\n|---|---|---|---|\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    day = today().isoformat()
+    head = L(f"# 现在在做什么\n\n保洁时自动生成于 {day}，不要手改。\n\n| 区 | 组 | 项目 | 状态 |",
+             f"# What is in progress\n\nGenerated by baojie on {day}; do not edit by hand.\n\n| Area | Group | Project | Status |")
+    f.write_text(head + "\n|---|---|---|---|\n" + "\n".join(rows) + "\n", encoding="utf-8")
 
 
 def execute(moves, c, plan_text=""):
@@ -974,27 +1041,27 @@ def execute(moves, c, plan_text=""):
     found = gather(docs_near(pairs, c), c, spelled(pairs, c))
     live = soft_links(c)
     done, dirs, failed = [], [], []
-    log = rec / "记录.json"
+    log = rec / record_name("record")
     save = lambda **k: log.write_text(json.dumps({"time": stamp, "moves": done, "dirs": dirs, **k}, ensure_ascii=False, indent=1), encoding="utf-8")
-    (rec / "计划.tsv").write_text(plan_text, encoding="utf-8")
+    (rec / record_name("plan")).write_text(plan_text, encoding="utf-8")
     for i, q, _ in moves:
         try:
             new = [p for p in [q.parent, *q.parent.parents] if not p.exists()]
             q.parent.mkdir(parents=True, exist_ok=True)
             dirs += [str(p) for p in new]
             if os.path.lexists(q) and not os.path.samefile(q, i.path):
-                raise OSError("目标已经有了")
+                raise OSError(L("目标已经有了", "destination already exists"))
             ino = i.path.lstat().st_ino
             if i.path.stat().st_dev != q.parent.stat().st_dev:
-                raise OSError("不在同一块磁盘")
+                raise OSError(L("不在同一块磁盘", "not on the same disk"))
             os.rename(i.path, q)
             if q.lstat().st_ino != ino:
-                raise OSError("搬完核对不上")
+                raise OSError(L("搬完核对不上", "check after moving failed"))
             done.append([str(i.path), str(q)]); save(edits=[])
         except OSError as e:
             failed.append((short(i.path), str(e)))
     edits, broken = rewrite(found, done, c, rec)
-    broken += [f"{short(n)}: {os.readlink(n)}（软链）" for n in (remap(l, done) for l in live) if not os.path.exists(n)]
+    broken += [f"{short(n)}: {os.readlink(n)}" + L("（软链）", " (symlink)") for n in (remap(l, done) for l in live) if not os.path.exists(n)]
     save(edits=edits)
     follow_conf(c, done)
     index(c)
@@ -1026,77 +1093,92 @@ def cmd_apply(a, c):
             out.append(d)
             for i, q, w in sorted(by[d], key=lambda m: m[1].name):
                 where = "" if q.parent == i.path.parent else (f"{q.parent.name}/" if q.parent.parent == i.path.parent else short(q.parent) + "/")
-                out.append(f"  {i.name}  →  {where}{q.name}" + (f"（{w}）" if w else ""))
+                out.append(f"  {i.name}  →  {where}{q.name}" + (L(f"（{w}）", f" ({w})") if w else ""))
         if len(out) > 160:
-            f = Path(a.plan).with_name("预览.txt")
+            f = Path(a.plan).with_name(record_name("preview"))
             f.write_text("\n".join(out) + "\n", encoding="utf-8")
-            out = out[:60] + [f"……共 {len(out)} 行，全文在 {f}"]
+            out = out[:60] + [L(f"……共 {len(out)} 行，全文在 {f}", f"... {len(out)} lines in total, full list in {f}")]
         print("\n".join(out))
     for s, w in skipped:
-        print(f"跳过 {s}（{w}）")
-    print(f"搬动或改名 {len(moves)}，跳过 {len(skipped)}")
+        print(L(f"跳过 {s}（{w}）", f"skipped {s} ({w})"))
+    print(L(f"搬动或改名 {len(moves)}，跳过 {len(skipped)}", f"to move or rename {len(moves)}, skipped {len(skipped)}"))
     if not a.go:
-        print("这是预览，没有动文件。加 --go 执行。"); return
+        print(L("这是预览，没有动文件。加 --go 执行。", "Preview only, nothing was moved. Add --go to execute.")); return
     if not moves:
         return
+    remember(c)
     rec, done, edits, broken, failed = execute(moves, c, open(a.plan, encoding="utf-8").read())
     for s, w in failed:
-        print(f"没搬成 {s}（{w}）")
+        print(L(f"没搬成 {s}（{w}）", f"not moved {s} ({w})"))
     for b in broken:
-        print(f"断链 {b}")
-    print(f"完成 {len(done)}，没搬成 {len(failed)}，跟着改了路径的文件 {len(edits)}，断链 {len(broken)}\n记录: {rec}")
+        print(L("断链 ", "broken link ") + b)
+    print(L(f"完成 {len(done)}，没搬成 {len(failed)}，跟着改了路径的文件 {len(edits)}，断链 {len(broken)}\n记录: {rec}",
+            f"done {len(done)}, not moved {len(failed)}, files with updated paths {len(edits)}, broken links {len(broken)}\nrecord: {rec}"))
     sys.exit(1 if failed or broken else 0)
 
 
+RECORD_FILES = {r["record"] for r in lang.RECORDS.values()}
+UNDONE_FILES = {r["undone"] for r in lang.RECORDS.values()}
+
+
+def record_file(folder):
+    return next((folder / n for n in sorted(RECORD_FILES) if (folder / n).is_file()), None)
+
+
+def undone(folder):
+    return any((folder / n).exists() for n in UNDONE_FILES)
+
+
 def records(c):
-    return [r.parent for r in sorted(c["_log"].glob("20*/记录.json"))]
+    return sorted((d for d in c["_log"].glob("20*") if record_file(d)), key=lambda d: d.name)
 
 
 def cmd_undo(a, c):
-    live = [r for r in records(c) if not (r / "已撤销").exists()]
+    live = [r for r in records(c) if not undone(r)]
     rec = Path(a.record) if a.record else (live[-1] if live else None)
-    if not rec or not (rec / "记录.json").is_file():
-        sys.exit("没有可以撤销的记录")
+    if not rec or not record_file(rec):
+        sys.exit(L("没有可以撤销的记录", "nothing to undo"))
     later = [r.name for r in live if r.name > rec.name]
     if later:
-        sys.exit("这之后还有 " + "、".join(later) + "，先撤销它们")
-    j, bad = json.loads((rec / "记录.json").read_text(encoding="utf-8")), 0
+        sys.exit(L("这之后还有 " + "、".join(later) + "，先撤销它们", "undo these later runs first: " + ", ".join(later)))
+    j, bad = json.loads(record_file(rec).read_text(encoding="utf-8")), 0
+    before = next((rec / r["before"] for r in lang.RECORDS.values() if (rec / r["before"]).is_dir()), rec / record_name("before"))
     for e in reversed(j["edits"]):
         if os.path.isfile(e["file"]) and sha(e["file"]) == e["after"]:
             st = os.stat(e["file"])
-            Path(e["file"]).write_bytes((rec / "改前" / e["before"]).read_bytes())
+            Path(e["file"]).write_bytes((before / e["before"]).read_bytes())
             os.utime(e["file"], ns=(st.st_atime_ns, st.st_mtime_ns))
         else:
-            bad += 1; print(f"后来又改过，路径没有改回去: {short(e['file'])}")
+            bad += 1; print(L("后来又改过，路径没有改回去: ", "edited since, paths not restored: ") + short(e["file"]))
     n = 0
     for s, d in reversed(j["moves"]):
         if os.path.lexists(d) and (not os.path.lexists(s) or os.path.samefile(s, d)):
             os.makedirs(os.path.dirname(s), exist_ok=True); os.rename(d, s); n += 1
         else:
-            bad += 1; print(f"没还原: {short(s)}")
+            bad += 1; print(L("没还原: ", "not restored: ") + short(s))
     for d in sorted(j["dirs"], key=len, reverse=True):
         try:
             os.rmdir(d)
         except OSError:
             pass
     follow_conf(c, [(d, s) for s, d in reversed(j["moves"])])
-    (rec / "已撤销").write_text(dt.datetime.now().isoformat(), encoding="utf-8")
+    (rec / record_name("undone")).write_text(dt.datetime.now().isoformat(), encoding="utf-8")
     index(c)
-    print(f"还原 {n}，有问题 {bad}")
+    print(L(f"还原 {n}，有问题 {bad}", f"restored {n}, problems {bad}"))
     sys.exit(1 if bad else 0)
 
 
 def cmd_check(a, c):
-    change, held, desk = survey(c, targets(a.path, c))
-    arch = sum("归档/" in r[6] for r in change)
-    print(f"散件 {len(desk)}，没编号或没版本号 {len(change) - arch}，该归档 {arch}，不能动 {len(held)}")
+    change, held, desk, arch = survey(c, targets(a.path, c))
+    print(L(f"散件 {len(desk)}，没编号或没版本号 {len(change) - arch}，该归档 {arch}，不能动 {len(held)}",
+            f"loose {len(desk)}, missing a number or version {len(change) - arch}, due for archive {arch}, left alone {len(held)}"))
     for r in (desk + change)[:20]:
         print(f"  {r[1]}  {r[6]}")
     sys.exit(1 if desk or change else 0)
 
 
 def cmd_find(a, c):
-    recs = [json.loads((r / "记录.json").read_text(encoding="utf-8"))["moves"] for r in records(c) if not (r / "已撤销").exists()]
+    recs = [json.loads(record_file(r).read_text(encoding="utf-8"))["moves"] for r in records(c) if not undone(r)]
     seen, kw = {}, nfc(a.word).casefold()
     for n, mv in enumerate(recs):
         for s, d in mv:
@@ -1106,9 +1188,9 @@ def cmd_find(a, c):
                     p = remap(p, later)
                 seen[p] = s
     for p, s in seen.items():
-        print(f"{nfc(os.path.basename(s))}\n  → {short(p)}" + ("" if os.path.lexists(p) else "（后来又被移走了）"))
+        print(f"{nfc(os.path.basename(s))}\n  → {short(p)}" + ("" if os.path.lexists(p) else L("（后来又被移走了）", " (moved again since)")))
     if not seen:
-        print("搬动记录里没有这个名字")
+        print(L("搬动记录里没有这个名字", "no such name in the move records"))
 
 
 def cmd_new(a, c):
@@ -1125,6 +1207,8 @@ def cmd_new(a, c):
         num = 100 if num == 90 else num
     vs = [vt(i.ver) for i in mine + past if i.theme.casefold() == k and i.ver and i.ver != "-"]
     ver = max(vs)[0] + 1 if vs else len({i.stem for i in mine}) + 1
+    if a.go:
+        remember(c)
     if a.go and mine:
         users = Users(c)
         mv = [m for m in layout(d, items, c, {i.path for i in mine}) if m[0] in mine and not users.why(m[0], True)]
@@ -1132,16 +1216,39 @@ def cmd_new(a, c):
         if mv:
             _, done, *_ = execute(mv, c)
             for s, t in done:
-                print(f"旧版收好了: {short(t)}", file=sys.stderr)
+                print(L("旧版收好了: ", "older version archived: ") + short(t), file=sys.stderr)
     print(d / (" ".join((f"{num:02d}", clean(a.theme), f"v{ver}", today().isoformat())) + ext))
 
 
 def cmd_keep(a, c):
     p = full(a.item)
     if not os.path.lexists(p):
-        sys.exit(f"没有这个文件: {a.item}")
+        sys.exit(L("没有这个文件: ", "no such file: ") + a.item)
+    remember(c)
     update_conf(keep=sorted(set(c["keep"]) | {short(p)}))
-    print(f"以后一直留在外面: {short(p)}")
+    print(L("以后一直留在外面: ", "will stay out from now on: ") + short(p))
+
+
+def cmd_lang(a, c):
+    if a.code:
+        return print(c["_lang"])
+    if a.command:
+        return print(lang.command(c["_lang"])[1], end="")
+    if a.value:
+        new = lang.code(a.value) or sys.exit(L("认不出这种语言: ", "unknown language: ") + a.value)
+        raw, change = raw_conf(), {"lang": new}
+        if new != c["_lang"] and (records(c) or c["_inbox"].is_dir()):   # 整理过：收件箱、记录、安装包留在原处
+            change.update({k: c[k] for k in ("inbox", "installers", "log")})
+        update_conf(**change)
+        c = config()
+    source = {"env": L("环境变量", "environment variable"), "saved": L("已保存", "saved"),
+              "records": L("以前的整理记录", "earlier records"), "system": L("系统语言", "system language")}[c["_source"]]
+    print(L(f"语言 {c['_lang']}（{source}" + ("" if c["_saved"] else "，还没保存") + "）",
+            f"language {c['_lang']} ({source}" + ("" if c["_saved"] else ", not saved yet") + ")"))
+    if c["_lang"] not in lang.NAMES:
+        print(L("没有内置这种语言的文件夹名，现在用英文；可以在设置的 names 里写自己的", "no built-in folder names for this language, using English; put your own under names in the config"))
+    for k, v in NAMES.items():
+        print(f"  {k}: {v}")
 
 
 def main():
@@ -1154,6 +1261,7 @@ def main():
     p = sub.add_parser("find"); p.add_argument("word"); p.set_defaults(fn=cmd_find)
     p = sub.add_parser("new"); p.add_argument("folder"); p.add_argument("theme"); p.add_argument("--ext", default=""); p.add_argument("--go", action="store_true"); p.set_defaults(fn=cmd_new)
     p = sub.add_parser("keep"); p.add_argument("item"); p.set_defaults(fn=cmd_keep)
+    p = sub.add_parser("lang"); p.add_argument("value", nargs="?"); p.add_argument("--code", action="store_true"); p.add_argument("--command", action="store_true"); p.set_defaults(fn=cmd_lang)
     a = ap.parse_args()
     a.fn(a, config())
 

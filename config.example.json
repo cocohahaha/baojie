@@ -1,8 +1,7 @@
 {
   "days": 14,
-  "installers": "~/Documents/90 归档/安装包",
-  "hands_off": ["~/Documents/某个应用自己的目录"],
-  "shelves_only": ["~/Documents/01 进行中/某个被程序写死路径的项目"],
+  "hands_off": ["~/Documents/An app's own folder"],
+  "shelves_only": ["~/Documents/A project whose paths are hard-coded"],
   "guides": ["~/AGENTS.md", "~/Documents/AGENTS.md"],
   "keep": []
 }

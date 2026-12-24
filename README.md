@@ -1,32 +1,36 @@
-# 保洁 baojie
+# Baojie (保洁): file housekeeping for AI agents
 
-给 AI agent 用的整理文件 skill。在 Claude Code 或 OpenCode 里输入 `/保洁`，桌面、下载和文稿里的东西就会归位、编号、标版本，旧的收进归档。
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Español](README.es.md)
 
-整理前：
+A skill that tidies your computer. Type `/baojie` in Claude Code or OpenCode, or just say "tidy up my files": loose items from Desktop, Downloads and Documents are filed, numbered and versioned, and old ones are archived.
 
-```
-2026-12-16 使用说明.pdf
-2026-12-17 使用说明.pdf
-2026-12-22 使用说明.pdf
-2026-11-25 旧调研.html
-```
-
-整理后：
+Before:
 
 ```
-02 使用说明 v3 2026-12-22.pdf
-99 归档/
-  01 旧调研 v1 2026-11-25.html
-  02 使用说明 v1 2026-12-16.pdf
-  02 使用说明 v2 2026-12-17.pdf
+2026-12-16 user guide.pdf
+2026-12-17 user guide.pdf
+2026-12-22 user guide.pdf
+2026-11-25 old study.html
 ```
 
-判断由模型做：这是什么、该放哪、是不是同一份东西的新版。编号、版本号、归档、搬动和撤销由脚本做，所以每次结果一致。脚本不删除、不覆盖文件，每次整理都能整批撤销；程序正在用或配置里写着的路径不动；文件搬走后，说明文件和网页里的链接一起改。
+After:
 
-安装（macOS，只需要系统自带的 Python 3）：
+```
+02 user guide v3 2026-12-22.pdf
+99 Archive/
+  01 old study v1 2026-11-25.html
+  02 user guide v1 2026-12-16.pdf
+  02 user guide v2 2026-12-17.pdf
+```
+
+The model makes the judgments: what each thing is, where it belongs, whether two files are versions of one. The script does the numbering, versioning, archiving, moving and undoing, so results are consistent. It never deletes or overwrites, every run can be undone as a whole, paths that programs use are left alone, and links in notes and web pages are updated when files move.
+
+Install (macOS; only the system Python 3 is needed):
 
 ```bash
 git clone https://github.com/cocohahaha/baojie.git && cd baojie && ./install.sh
 ```
 
-设置写在 `~/.config/baojie/config.json`，样子见 `config.example.json`。测试：`python3 tests/test_baojie.py`。
+The agent replies in the language you write in. Folder names follow your choice, or the system language if you make none, and stay the same afterwards. Built in: English, 简体中文, 繁體中文, 日本語, 한국어, Français, Deutsch, Español. To pick one at install time, run `./install.sh ja`. Other languages can set their own folder names in the settings.
+
+Settings are in `~/.config/baojie/config.json`; see `config.example.json`. The first run on a computer asks you to confirm the language and shows a preview before moving anything. Tests: `python3 tests/test_baojie.py`.

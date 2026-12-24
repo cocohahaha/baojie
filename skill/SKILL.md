@@ -1,61 +1,80 @@
 ---
 name: baojie
-description: 保洁：把电脑上乱放的文件整理好。桌面、下载、文稿里的散件归到该去的地方，文件和文件夹编号，同一份东西标明 v1、v2、v3，旧版和两周没动过的报告自动收进「99 归档」，不删文件，可以整批撤销。Use when Coco 输入 /保洁、/baojie，说「保洁」「管家」「打扫一下」「收拾一下」「整理文件」「桌面好乱」「下载清一下」，问「那个文件去哪了」，或要撤销上次整理。做完报告要取文件名时也用它。
+description: Housekeeping for a messy computer. Files loose items from Desktop, Downloads and Documents, numbers files and folders, marks versions v1/v2/v3, moves old versions and stale reports into an archive folder. Never deletes; every run can be undone. Use when the user types /baojie or /保洁, asks to tidy, clean up or organise files, asks where a file went, wants to undo the last tidy, or needs a filename for a new report. Also 保洁、整理文件、收拾一下、桌面好乱、下载清一下、整理檔案、ファイル整理、파일 정리、ranger mes fichiers、Dateien aufräumen、ordenar mis archivos.
 ---
 
-# 保洁
+# Baojie (保洁, housekeeping)
 
-Coco 说一声就全做完，不让她重复规则，也不中途问她。你负责判断，脚本负责编号、版本号、归档、搬动和撤销。**不要自己用 mv 搬，不要自己编文件名。**
+The user says it once and you do all of it: no rules to repeat and no questions along the way, except on the first run. You make the judgments; the script numbers, versions, archives, moves and undoes. **Never move files yourself with `mv`, and never invent file names.**
 
-脚本在本 skill 目录的 `scripts/baojie.py`，下面写作 `baojie.py`，用 `python3` 运行。
+The script is `scripts/baojie.py` in this skill's folder (below: `baojie.py`). Run it with `python3`.
 
-## 规矩
+## Language
 
-1. 文件和文件夹都有编号，子文件夹里也有。编号跟着东西走：同一份东西的各种格式、各个版本共用一个号，定了不再变。
-2. 名字的写法是 `编号 主题 v版本 日期`，例如 `03 使用说明 v3 2026-12-22.pdf`。报告都写版本和日期；证件、书这类只有一份的，只写编号和主题。
-3. 外面只留最新一版，旧版进同一个文件夹的 `99 归档/`。
-4. 报告、截图、原型超过 14 天没改也没打开过，进 `99 归档/`。证件、合同、参考书、客户资料不按时间归档。
-5. 什么都不删。装过的安装包进归档区的安装包文件夹。
-6. 程序认着的名字不改：代码、脚本数据、配置里写着的路径、软链指着的东西、`报告/`、`_截图/`、`AGENTS.md` 这类约定名、应用自己的目录。脚本会自动跳过。
+- Talk to the user in the language they are writing in, whatever language this file or the script's output is in.
+- Folder names on disk use one saved language: what the user chose, otherwise what earlier runs on this computer used, otherwise the system language. `baojie.py lang` shows it and the folder names; `baojie.py lang ja` changes it. Built in: `en`, `zh-Hans`, `zh-Hant`, `ja`, `ko`, `fr`, `de`, `es`.
+- For any other language, run `baojie.py lang <code>` and put translated folder names under `names` in the settings file (keys: `inbox`, `review`, `archive`, `area`, `installers`, `log`, `reports`, `screenshots`, `prototypes`, `duplicate`).
+- The theme inside a file name stays in the language of the content.
 
-## 她怎么说，你怎么做
+Folder names below are written in English. On disk they are the ones `baojie.py lang` prints.
 
-| 她说 | 做 |
+## First run on a computer
+
+When `baojie.py lang` says the language comes from the system and is not saved yet:
+
+1. Tell the user which language the folder names will use, and change it if they want another (usually the one they are writing to you in).
+2. Ask which folders belong to apps or must stay as they are, and add them to `hands_off` in the settings file.
+3. Scan and preview, say in a few sentences what would change, and execute only after they agree.
+
+Later runs ask nothing.
+
+## Rules
+
+1. Files and folders are numbered, in subfolders too. A number stays with its item: all formats and versions of one thing share it, and it never changes.
+2. A name reads `number theme vN date`, for example `03 user guide v3 2026-12-22.pdf`. Reports always carry version and date; single-copy items such as IDs or books carry only number and theme.
+3. Only the latest version stays out. Older ones go to `99 Archive/` in the same folder.
+4. Reports, screenshots and prototypes not changed or opened for 14 days go to `99 Archive/`. IDs, contracts, reference books and client material are never archived by age.
+5. Nothing is deleted. Installers move to the installers folder in the archive area.
+6. Names that programs rely on are left alone: code, script data, paths written in settings, symlink targets, conventional names such as `Reports/`, `_Screenshots/` and `AGENTS.md`, and apps' own folders. The script skips them.
+
+## What they say, what you do
+
+| The user says | Do |
 |---|---|
-| `/保洁` | 全部整理，照下面的步骤 |
-| `/保洁 下载`、`/保洁 某项目` | 只整理那里，把文件夹路径传给 `scan` |
-| `/保洁 看看` | 只盘点，说清楚会动什么，不执行 |
-| `/保洁 撤销` | `baojie.py undo` |
-| `/保洁 找 某某`、「那个文件去哪了」 | `baojie.py find 某某`，没有就在文稿里搜 |
-| 「这份留着」 | `baojie.py keep 路径`，以后不按时间归档它 |
+| `/baojie`, "tidy up" | Everything, following the steps below |
+| `/baojie downloads`, a project name | Only that place: pass the folder path to `scan` |
+| "just look", preview | Scan and preview, say what would move, do not execute |
+| undo | `baojie.py undo` |
+| "where did X go" | `baojie.py find X`; if nothing, search Documents |
+| "keep this one here" | `baojie.py keep <path>`, so it is never archived by age |
 
-## 步骤
+## Steps
 
-1. **盘点。** `baojie.py scan`。它写出一份计划表（TSV），每行一样东西，最后一列是它打算改成什么。超过 200 行时按区分几次做，一次一个区。
-2. **判断。** 读计划表，直接改这几列：
-   - `待定` 的散件：看内容再决定，图片打开看，PDF 看第一页，压缩包看目录。填「放到」和「主题」，状态改成 `自动`。放哪里照 `~/Documents/AGENTS.md` 的地图。目标文件夹不存在时写不带编号的名字，脚本会编号新建。
-   - 主题要让人一看就懂。`ScreenShot_2026…`、`report-183723`、`未命名` 这种，换成内容是什么。
-   - 名字不同、其实是同一份东西的，把主题改成一样，脚本就会排成 v1、v2。名字像、其实是两件事的，主题改开。每周一份、每月一份的，版本写 `-`。
-   - 证件、合同、财务要归档旧版之前，打开比对过再同意；拿不准写 `留着`。
-   - 实在判断不了归属的，放 `~/Documents/00 收件箱/待确认`。
-3. **预览。** `baojie.py apply 计划.tsv`，检查名字和去处，不对就改计划表再看一次。
-4. **执行。** `baojie.py apply 计划.tsv --go`。写着这些路径的说明文件和网页链接会一起改好。
-5. **复查。** `baojie.py check`。还有剩的，处理完再结束。断链不为 0 就先 `undo`，查清原因再来。
+1. **Scan.** `baojie.py scan` writes a plan (TSV), one item per line; the last column is what the script intends to do, and it prints where the plan is. Over 200 lines, work one area at a time.
+2. **Judge.** Read the plan and edit it. Columns: status, path, move-to, theme, version, date, note. Status is `auto`, `archive`, `keep`, `skip` or `pending` (Chinese setups print 自动 归档 留着 不动 待定; both are accepted).
+   - `pending` loose items: look inside first (open images, read page one of a PDF, list an archive). Fill move-to and theme and set `auto`. If `~/Documents/AGENTS.md` maps the folders, follow it; otherwise group by what the files are. For a folder that does not exist yet, write its name without a number and the script numbers it.
+   - A theme must be readable at a glance. Replace `ScreenShot_2026…`, `report-183723` or `untitled` with what the thing is.
+   - Same thing under different names: give them the same theme so they become v1, v2. Similar names for different things: make the themes differ. Weekly or monthly issues: version `-`.
+   - Before archiving an older version of an ID, contract or financial file, open both and compare; if unsure, set `keep`.
+   - If you cannot tell where something belongs, put it in `To review` inside the inbox folder.
+3. **Preview.** `baojie.py apply <plan>`. Check names and destinations; edit and preview again if needed.
+4. **Execute.** `baojie.py apply <plan> --go`. Notes and web pages that mention moved paths are updated with them.
+5. **Check.** `baojie.py check`. Handle what is left before finishing. If broken links are not 0, `undo` first and find the cause.
 
-## 回复
+## Reply
 
-用三五句话告诉她：收了多少，主要放到哪里；归档了哪几类；有没有东西等她定；不满意说「撤销」。不列清单，不贴日志，不讲脚本。有没编号的项目时，用一句话说是因为程序认着它的路径。安装包合计超过 1 GB 时提一句可以清掉。
+Three to five sentences in the user's language: how much was tidied and where it mostly went, what kinds of things were archived, whether anything waits for their decision, and that saying "undo" reverses it. No lists, logs or talk about the script. If some items have no number, say in one sentence that a program relies on their paths. If installers total over 1 GB, mention they can be cleared.
 
-## 新做的报告怎么取名
+## Naming a new report
 
-任何 agent 做完报告，先取名再存，不要并排放一份名字差不多的：
+Any agent that finishes a report gets the name before saving, so near-identical names never sit side by side:
 
 ```bash
-python3 ~/.claude/skills/baojie/scripts/baojie.py new "<项目>/报告" "主题" --ext html --go
+python3 ~/.claude/skills/baojie/scripts/baojie.py new "<project>/Reports" "theme" --ext html --go
 ```
 
-它输出完整路径。同一主题会自动接着上一版的版本号，并把旧版收进 `99 归档/`。要接着改一份已经归档的，先把它移回外面。
+It prints the full path. The same theme continues the version number and archives the older one. To keep editing an archived version, move it back out first.
 
-## 设置
+## Settings
 
-`~/.config/baojie/config.json`：多少天归档（`days`）、不进去的目录（`hands_off`）、只整理报告和截图的项目（`shelves_only`）、一直留在外面的（`keep`）。每次搬动的记录和底稿在 `_整理记录/保洁/`。
+`~/.config/baojie/config.json`: language (`lang`), own folder names (`names`), days before archiving (`days`), folders never entered (`hands_off`), projects where only reports and screenshots are tidied (`shelves_only`), items that always stay out (`keep`). Each run's record and backups are in the log folder that `baojie.py lang` shows.

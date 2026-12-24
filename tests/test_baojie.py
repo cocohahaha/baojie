@@ -1,12 +1,17 @@
 """在临时目录里造一台乱电脑，跑完整流程。用法: python3 tests/test_baojie.py"""
-import datetime as dt, hashlib, json, os, subprocess, sys, tempfile, unittest
+import datetime as dt, hashlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "skill/scripts/baojie.py"
 TODAY = "2026-12-23"
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(TOOL.parent))
+import lang
 
 
 class Case(unittest.TestCase):
+    LANG = "zh-Hans"
+
     def setUp(s):
         s.tmp = tempfile.TemporaryDirectory()
         s.home = Path(os.path.realpath(s.tmp.name))
@@ -27,7 +32,7 @@ class Case(unittest.TestCase):
         return p
 
     def run_(s, *a, code=0):
-        env = {**os.environ, "BAOJIE_HOME": str(s.home), "BAOJIE_TODAY": TODAY}
+        env = {**os.environ, "BAOJIE_HOME": str(s.home), "BAOJIE_TODAY": TODAY, "BAOJIE_LANG": s.LANG, "PYTHONDONTWRITEBYTECODE": "1"}
         r = subprocess.run([sys.executable, str(TOOL), *map(str, a)], capture_output=True, text=True, env=env)
         if code is not None:
             s.assertEqual(r.returncode, code, r.stdout + r.stderr)
@@ -285,6 +290,117 @@ class Case(unittest.TestCase):
         s.put(d / "年框.html"); s.put(d / "年框.md"); s.put(d / "_work/build.py", 'open("年框.html", "w")')
         s.tidy()
         s.assertTrue((d / "年框.html").exists() and (d / "年框.md").exists())
+
+    def empty(s):
+        """去掉 setUp 里造的中文文件夹，只留空的文稿。"""
+        shutil.rmtree(s.doc)
+        s.doc.mkdir()
+
+    def test_report_folder_of_another_language(s):
+        s.LANG = "en"
+        s.put(s.rep / "2026-12-01 旧调研.html", day="2026-12-01")
+        s.run_("scan")
+        s.run_("apply", s.doc / "_Tidy log/baojie/plan.tsv", "--go")
+        s.assertEqual(s.names(s.rep), ["99 Archive"])
+
+    def conf(s):
+        return json.loads((s.home / ".config/baojie/config.json").read_text(encoding="utf-8"))
+
+    def test_english(s):
+        s.LANG = "en"; s.empty()
+        rep = s.doc / "01 Work/01 Client/Reports"
+        for day in ("2026-12-16", "2026-12-22"):
+            s.put(rep / f"{day} user guide.pdf", day=day)
+        s.put(rep / "2026-12-01 old study.html", day="2026-12-01")
+        s.put("Desktop/notes.txt"); s.put("Downloads/App.dmg")
+        before = s.snap()
+        s.assertIn("to archive 2", s.run_("scan"))
+        plan = s.doc / "_Tidy log/baojie/plan.tsv"
+        text = plan.read_text(encoding="utf-8")
+        s.assertIn("pending\t~/Desktop/notes.txt", text)
+        s.assertNotRegex(text, "[\u4e00-\u9fff]")
+        s.assertIn("broken links 0", s.run_("apply", plan, "--go"))
+        done = rep
+        s.assertEqual(s.names(done), ["02 user guide v2 2026-12-22.pdf", "99 Archive"])
+        s.assertEqual(s.names(done / "99 Archive"), ["01 old study v1 2026-12-01.html", "02 user guide v1 2026-12-16.pdf"])
+        s.assertTrue((s.doc / "90 Archive/01 Installers/01 App.dmg").exists())
+        s.assertEqual(s.conf()["lang"], "en")
+        s.assertIn("restored", s.run_("undo"))
+        s.assertEqual({k for k in before if "Tidy log" not in k}, {k for k in s.snap() if "Tidy log" not in k})
+
+    def test_saved_language_beats_system_and_names_stay(s):
+        s.LANG = "ja"; s.empty()
+        s.put(s.doc / "01 仕事/01 顧客/レポート/2026-12-01 調査.html", day="2026-12-01")
+        s.tidy_in("_整理記録/baojie/plan.tsv")
+        s.assertTrue((s.doc / "01 仕事/01 顧客/レポート/99 アーカイブ/01 調査 v1 2026-12-01.html").exists())
+        s.LANG = ""
+        s.assertIn("language ja (saved)", s.run_("lang"))
+
+    def tidy_in(s, plan):
+        s.run_("scan")
+        return s.run_("apply", s.doc / plan, "--go")
+
+    def test_switching_keeps_old_places_and_undo(s):
+        s.put(s.rep / "2026-12-22 说明.html")
+        before = s.snap()
+        s.tidy()
+        s.LANG = ""
+        s.run_("lang", "en")
+        c = s.conf()
+        s.assertEqual((c["lang"], c["log"]), ("en", "~/Documents/_整理记录/保洁"))
+        s.assertIn("to rename 0, to archive 0", s.run_("scan"))
+        s.assertTrue((s.rep.parent / "报告").is_dir())
+        s.run_("undo")
+        s.assertEqual({k for k in before if "_整理记录" not in k}, {k for k in s.snap() if "_整理记录" not in k})
+
+    def test_earlier_records_decide_language(s):
+        s.put(s.rep / "2026-12-22 说明.html")
+        s.tidy()
+        (s.home / ".config/baojie/config.json").unlink()
+        s.LANG = ""
+        s.assertIn("zh-Hans（以前的整理记录，还没保存）", s.run_("lang"))
+
+    def test_chinese_status_accepted_in_english(s):
+        s.LANG = "en"; s.empty()
+        s.put(s.doc / "01 Papers/IDs/passport.pdf")
+        s.put("Desktop/scan.pdf")
+        s.run_("scan")
+        plan = s.doc / "_Tidy log/baojie/plan.tsv"
+        plan.write_text("\t".join(["自动", "~/Desktop/scan.pdf", "~/Documents/01 Papers", "lease", "", "", ""]), encoding="utf-8")
+        s.run_("apply", plan, "--go")
+        s.assertTrue(list(s.doc.glob("01 Papers/*lease.pdf")))
+
+    def test_own_names_for_other_language(s):
+        s.LANG = ""; s.empty()
+        s.put(s.home / ".config/baojie/config.json", json.dumps({"lang": "it", "names": {"archive": "99 Vecchio", "reports": "Relazioni"}}))
+        rep = s.doc / "01 Lavoro/01 Cliente/Relazioni"
+        s.put(rep / "2026-12-01 studio.html", day="2026-12-01")
+        s.tidy_in("_Tidy log/baojie/plan.tsv")
+        s.assertEqual(s.names(rep), ["99 Vecchio"])
+        s.assertIn("to rename 0, to archive 0", s.run_("scan"))
+
+    def test_language_tables(s):
+        for tag, want in (("zh-Hans-CN", "zh-Hans"), ("zh_CN.UTF-8", "zh-Hans"), ("zh-TW", "zh-Hant"), ("zh-Hant-HK", "zh-Hant"),
+                          ("zh-Hans-HK", "zh-Hans"), ("ja-JP", "ja"), ("en_US.UTF-8", "en"), ("C.UTF-8", None), ("", None)):
+            s.assertEqual(lang.code(tag), want, tag)
+        for code, n in lang.NAMES.items():
+            s.assertEqual(set(n), set(lang.FIELDS), code)
+            s.assertTrue(all(n.values()), code)
+            s.assertRegex(n["archive"][3:], f"^(?i:{lang.ARCHIVE_WORDS})$", code)
+            s.assertIn(code, lang.COMMANDS)
+
+    def test_every_builtin_language_round_trip(s):
+        for code, n in lang.NAMES.items():
+            with s.subTest(code):
+                s.tearDown(); s.setUp(); s.LANG = code; s.empty()
+                rep = s.doc / "01 A/01 B" / n["reports"]
+                s.put(rep / "2026-12-01 x.html", day="2026-12-01"); s.put(rep / "2026-12-22 y.html", day="2026-12-22")
+                plan = n["log"] + "/" + lang.RECORDS.get(code, lang.RECORDS["en"])["plan"]
+                s.tidy_in(plan)
+                s.assertEqual(s.names(rep), sorted(["02 y v1 2026-12-22.html", n["archive"]]))
+                before = s.snap()
+                s.tidy_in(plan)
+                s.assertEqual({k for k in before if n["log"] not in k}, {k for k in s.snap() if n["log"] not in k})
 
 
 def parallel():
